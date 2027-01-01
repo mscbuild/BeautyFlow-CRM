@@ -1,4 +1,3 @@
-
 from datetime import datetime, date, timedelta
 from pathlib import Path
 from io import BytesIO
