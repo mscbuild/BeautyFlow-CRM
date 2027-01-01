@@ -1,5 +1,16 @@
-
+[demo]: https://mscbuild.github.io/BeautyFlow-CRM/
 # BeautyFlow CRM 2.0
+ 
+
+# Date analysis
+![](https://komarev.com/ghpvc/?username=mscbuild) 
+ ![](https://img.shields.io/github/license/mscbuild/BeautyFlow-CRM/) 
+ ![](https://img.shields.io/github/repo-size/mscbuild/BeautyFlow-CRM/)
+![](https://img.shields.io/badge/PRs-Welcome-green)
+![](https://img.shields.io/badge/code%20style-python-green)
+![](https://img.shields.io/github/stars/mscbuild)
+![](https://img.shields.io/badge/Topic-Github-lighred)
+![](https://img.shields.io/website?url=https%3A%2F%2Fgithub.com%2Fmscbuild)
 
 Local-first business management system built with
 Python, FastAPI, React and SQLite.
