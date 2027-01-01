@@ -1,307 +1,504 @@
-from fastapi import FastAPI, Depends, UploadFile, File
-from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import (
-    create_engine, Column, Integer, String,
-    Float, Date, ForeignKey, func
-)
-from sqlalchemy.orm import declarative_base, sessionmaker, Session
-from datetime import date
+
+from datetime import datetime, date, timedelta
+from pathlib import Path
 from io import BytesIO
+import sqlite3
 import pandas as pd
 
-DATABASE_URL = "sqlite:///./beautyflow.db"
-
-engine = create_engine(
-    DATABASE_URL,
-    connect_args={"check_same_thread": False}
+from fastapi import (
+    FastAPI, Depends, HTTPException, UploadFile,
+    File, Header
 )
-SessionLocal = sessionmaker(bind=engine)
-Base = declarative_base()
+from fastapi.responses import StreamingResponse
+from sqlalchemy.orm import Session
+from sqlalchemy import func
 
-app = FastAPI(title="BeautyFlow CRM API")
+from reportlab.pdfgen import canvas
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+from .database import (
+    Base, engine, get_db, BACKUP_DIR, EXPORT_DIR
+)
+from .models import (
+    User, Client, Employee, Service, Appointment,
+    Expense, LoyaltyTransaction, Reminder
+)
+from .security import (
+    hash_password, verify_password,
+    create_token, decode_token
 )
 
-
-class Client(Base):
-    __tablename__ = "clients"
-
-    id = Column(Integer, primary_key=True)
-    name = Column(String, nullable=False)
-    phone = Column(String, unique=True)
-    email = Column(String)
-    notes = Column(String)
-
-
-class Service(Base):
-    __tablename__ = "services"
-
-    id = Column(Integer, primary_key=True)
-    name = Column(String, nullable=False)
-    price = Column(Float, nullable=False)
-    duration = Column(Integer, default=60)
-
-
-class Appointment(Base):
-    __tablename__ = "appointments"
-
-    id = Column(Integer, primary_key=True)
-    client_id = Column(Integer, ForeignKey("clients.id"))
-    service_id = Column(Integer, ForeignKey("services.id"))
-    appointment_date = Column(Date, nullable=False)
-    status = Column(String, default="scheduled")
-    price = Column(Float, nullable=False)
-
-
-class Expense(Base):
-    __tablename__ = "expenses"
-
-    id = Column(Integer, primary_key=True)
-    description = Column(String)
-    amount = Column(Float, nullable=False)
-    expense_date = Column(Date, nullable=False)
-
+app = FastAPI(title="BeautyFlow CRM 2.0")
 
 Base.metadata.create_all(bind=engine)
 
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+def serialize(obj):
+    result = {}
+    for column in obj.__table__.columns:
+        value = getattr(obj, column.name)
+        result[column.name] = (
+            value.isoformat() if hasattr(value, "isoformat")
+            else value
+        )
+    return result
+
+
+def current_user(
+    authorization: str = Header(None),
+    db: Session = Depends(get_db)
+):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "Authentication required")
+
+    payload = decode_token(authorization[7:])
+    if not payload:
+        raise HTTPException(401, "Invalid or expired token")
+
+    user = db.get(User, int(payload["sub"]))
+    if not user or not user.active:
+        raise HTTPException(401, "Inactive user")
+
+    return user
+
+
+def require_roles(*roles):
+    def dependency(user=Depends(current_user)):
+        if user.role not in roles:
+            raise HTTPException(403, "Permission denied")
+        return user
+    return dependency
 
 
 @app.get("/")
 def home():
-    return {"app": "BeautyFlow CRM", "status": "running"}
+    return {"name": "BeautyFlow CRM", "version": "2.0"}
+
+
+# AUTHENTICATION
+
+@app.post("/api/auth/login")
+def login(data: dict, db: Session = Depends(get_db)):
+    user = db.query(User).filter(
+        User.username == data.get("username")
+    ).first()
+
+    if not user or not user.active or not verify_password(
+        data.get("password", ""), user.password_hash
+    ):
+        raise HTTPException(401, "Incorrect credentials")
+
+    return {
+        "access_token": create_token(user.id, user.role),
+        "token_type": "bearer",
+        "user": {
+            "id": user.id,
+            "username": user.username,
+            "role": user.role
+        }
+    }
+
+
+@app.post("/api/auth/users")
+def create_user(
+    data: dict,
+    db: Session = Depends(get_db),
+    admin=Depends(require_roles("admin"))
+):
+    if data.get("role") not in ("admin", "manager", "employee"):
+        raise HTTPException(400, "Invalid role")
+
+    if db.query(User).filter(
+        User.username == data["username"]
+    ).first():
+        raise HTTPException(409, "Username already exists")
+
+    user = User(
+        username=data["username"],
+        password_hash=hash_password(data["password"]),
+        role=data["role"]
+    )
+    db.add(user)
+    db.commit()
+    return {"success": True, "id": user.id}
 
 
 # CLIENTS
 
 @app.get("/api/clients")
-def get_clients(db: Session = Depends(get_db)):
-    return db.query(Client).order_by(Client.id.desc()).all()
+def clients(
+    q: str = "",
+    db: Session = Depends(get_db),
+    user=Depends(current_user)
+):
+    query = db.query(Client)
+
+    if q:
+        query = query.filter(Client.name.ilike(f"%{q}%"))
+
+    return [serialize(x) for x in query.order_by(
+        Client.name
+    ).all()]
 
 
 @app.post("/api/clients")
-def create_client(data: dict, db: Session = Depends(get_db)):
+def add_client(
+    data: dict,
+    db: Session = Depends(get_db),
+    user=Depends(current_user)
+):
     client = Client(
         name=data["name"],
-        phone=data.get("phone"),
-        email=data.get("email"),
-        notes=data.get("notes")
+        phone=data.get("phone") or None,
+        email=data.get("email") or None,
+        notes=data.get("notes"),
     )
     db.add(client)
-    db.commit()
-    db.refresh(client)
-    return client
+    try:
+        db.commit()
+        db.refresh(client)
+    except Exception:
+        db.rollback()
+        raise HTTPException(409, "Duplicate or invalid client data")
+
+    return serialize(client)
 
 
 @app.put("/api/clients/{client_id}")
-def update_client(
+def edit_client(
     client_id: int,
     data: dict,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    user=Depends(current_user)
 ):
-    client = db.query(Client).filter(
-        Client.id == client_id
-    ).first()
-
-    if not client:
-        return {"error": "Client not found"}
-
-    for key in ["name", "phone", "email", "notes"]:
-        if key in data:
-            setattr(client, key, data[key])
-
-    db.commit()
-    db.refresh(client)
-    return client
-
-
-@app.delete("/api/clients/{client_id}")
-def delete_client(client_id: int, db: Session = Depends(get_db)):
     client = db.get(Client, client_id)
     if not client:
-        return {"error": "Client not found"}
+        raise HTTPException(404, "Client not found")
 
-    db.delete(client)
+    for key in ("name", "phone", "email", "notes"):
+        if key in data:
+            setattr(client, key, data[key] or None)
+
     db.commit()
-    return {"success": True}
+    return serialize(client)
+
+
+# EMPLOYEES
+
+@app.get("/api/employees")
+def employees(
+    db: Session = Depends(get_db),
+    user=Depends(current_user)
+):
+    return [serialize(x) for x in db.query(Employee).all()]
+
+
+@app.post("/api/employees")
+def add_employee(
+    data: dict,
+    db: Session = Depends(get_db),
+    user=Depends(require_roles("admin", "manager"))
+):
+    item = Employee(
+        name=data["name"],
+        position=data.get("position", "Specialist")
+    )
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+    return serialize(item)
 
 
 # SERVICES
 
 @app.get("/api/services")
-def get_services(db: Session = Depends(get_db)):
-    return db.query(Service).all()
+def services(
+    db: Session = Depends(get_db),
+    user=Depends(current_user)
+):
+    return [serialize(x) for x in db.query(Service).all()]
 
 
 @app.post("/api/services")
-def create_service(data: dict, db: Session = Depends(get_db)):
-    service = Service(
+def add_service(
+    data: dict,
+    db: Session = Depends(get_db),
+    user=Depends(require_roles("admin", "manager"))
+):
+    item = Service(
         name=data["name"],
-        price=data["price"],
-        duration=data.get("duration", 60)
+        price=float(data["price"]),
+        duration=int(data.get("duration", 60))
     )
-    db.add(service)
+    db.add(item)
     db.commit()
-    db.refresh(service)
-    return service
+    db.refresh(item)
+    return serialize(item)
 
 
 # APPOINTMENTS
 
 @app.get("/api/appointments")
-def get_appointments(db: Session = Depends(get_db)):
-    return db.query(Appointment).order_by(
-        Appointment.appointment_date.desc()
-    ).all()
+def appointments(
+    db: Session = Depends(get_db),
+    user=Depends(current_user)
+):
+    return [serialize(x) for x in db.query(
+        Appointment
+    ).order_by(Appointment.appointment_date).all()]
 
 
 @app.post("/api/appointments")
-def create_appointment(data: dict, db: Session = Depends(get_db)):
-    appointment = Appointment(
-        client_id=data["client_id"],
-        service_id=data["service_id"],
-        appointment_date=date.fromisoformat(
-            data["appointment_date"]
-        ),
-        price=data["price"],
-        status="scheduled"
-    )
-    db.add(appointment)
-    db.commit()
-    db.refresh(appointment)
-    return appointment
-
-
-@app.patch("/api/appointments/{appointment_id}")
-def update_appointment(
-    appointment_id: int,
+def add_appointment(
     data: dict,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    user=Depends(current_user)
 ):
-    appointment = db.get(Appointment, appointment_id)
-    if not appointment:
-        return {"error": "Appointment not found"}
+    client = db.get(Client, data["client_id"])
+    employee = db.get(Employee, data["employee_id"])
+    service = db.get(Service, data["service_id"])
+
+    if not client or not employee or not service:
+        raise HTTPException(400, "Invalid client, employee or service")
+
+    start = datetime.fromisoformat(data["appointment_date"])
+    if start <= datetime.now():
+        raise HTTPException(400, "Appointment must be in the future")
+
+    end = start + timedelta(minutes=service.duration)
+
+    existing = db.query(Appointment).filter(
+        Appointment.employee_id == employee.id,
+        Appointment.status == "scheduled"
+    ).all()
+
+    for item in existing:
+        other_end = item.appointment_date + timedelta(
+            minutes=db.get(Service, item.service_id).duration
+        )
+        if start < other_end and item.appointment_date < end:
+            raise HTTPException(409, "Employee already booked")
+
+    item = Appointment(
+        client_id=client.id,
+        employee_id=employee.id,
+        service_id=service.id,
+        appointment_date=start,
+        price=float(data.get("price", service.price))
+    )
+
+    db.add(item)
+    db.flush()
+
+    db.add(Reminder(
+        appointment_id=item.id,
+        scheduled_at=start - timedelta(hours=24),
+        channel="local"
+    ))
+
+    db.commit()
+    db.refresh(item)
+    return serialize(item)
+
+
+@app.patch("/api/appointments/{item_id}")
+def update_appointment(
+    item_id: int,
+    data: dict,
+    db: Session = Depends(get_db),
+    user=Depends(current_user)
+):
+    item = db.get(Appointment, item_id)
+    if not item:
+        raise HTTPException(404, "Appointment not found")
 
     if "status" in data:
-        appointment.status = data["status"]
+        if data["status"] not in (
+            "scheduled", "completed", "cancelled", "no_show"
+        ):
+            raise HTTPException(400, "Invalid status")
+        item.status = data["status"]
+
+        if item.status == "completed":
+            points = int(item.price // 10)
+            client = db.get(Client, item.client_id)
+            client.points += points
+            db.add(LoyaltyTransaction(
+                client_id=client.id,
+                points=points,
+                description=f"Appointment #{item.id}"
+            ))
 
     db.commit()
-    return {"success": True}
+    return serialize(item)
 
 
-# DASHBOARD
+# FINANCE
 
-@app.get("/api/dashboard")
-def dashboard(db: Session = Depends(get_db)):
-    today = date.today()
+@app.get("/api/finance")
+def finance(
+    db: Session = Depends(get_db),
+    user=Depends(require_roles("admin", "manager"))
+):
+    start = date.today().replace(day=1)
 
     revenue = db.query(
         func.coalesce(func.sum(Appointment.price), 0)
     ).filter(
         Appointment.status == "completed",
-        func.strftime("%Y-%m", Appointment.appointment_date)
-        == today.strftime("%Y-%m")
+        func.date(Appointment.appointment_date) >= start.isoformat()
     ).scalar()
-
-    appointments_today = db.query(Appointment).filter(
-        Appointment.appointment_date == today
-    ).count()
-
-    clients_total = db.query(Client).count()
 
     expenses = db.query(
         func.coalesce(func.sum(Expense.amount), 0)
-    ).filter(
-        func.strftime("%Y-%m", Expense.expense_date)
-        == today.strftime("%Y-%m")
-    ).scalar()
+    ).filter(Expense.expense_date >= start).scalar()
 
     return {
         "revenue": float(revenue),
         "expenses": float(expenses),
-        "profit": float(revenue) - float(expenses),
-        "clients": clients_total,
-        "appointments_today": appointments_today
+        "profit": float(revenue) - float(expenses)
+    }
+
+
+@app.post("/api/expenses")
+def add_expense(
+    data: dict,
+    db: Session = Depends(get_db),
+    user=Depends(require_roles("admin", "manager"))
+):
+    item = Expense(
+        description=data["description"],
+        category=data.get("category", "Other"),
+        amount=float(data["amount"]),
+        expense_date=date.fromisoformat(
+            data.get("expense_date", date.today().isoformat())
+        )
+    )
+    db.add(item)
+    db.commit()
+    return serialize(item)
+
+
+# LOYALTY
+
+@app.post("/api/loyalty/redeem")
+def redeem_points(
+    data: dict,
+    db: Session = Depends(get_db),
+    user=Depends(require_roles("admin", "manager"))
+):
+    client = db.get(Client, data["client_id"])
+    points = int(data["points"])
+
+    if not client or points <= 0 or client.points < points:
+        raise HTTPException(400, "Insufficient loyalty points")
+
+    client.points -= points
+    db.add(LoyaltyTransaction(
+        client_id=client.id,
+        points=-points,
+        description="Points redeemed"
+    ))
+    db.commit()
+
+    return {"balance": client.points}
+
+
+# DASHBOARD
+
+@app.get("/api/dashboard")
+def dashboard(
+    db: Session = Depends(get_db),
+    user=Depends(current_user)
+):
+    today = date.today()
+    month_start = today.replace(day=1)
+
+    revenue = db.query(
+        func.coalesce(func.sum(Appointment.price), 0)
+    ).filter(
+        Appointment.status == "completed",
+        func.date(Appointment.appointment_date) >= month_start.isoformat()
+    ).scalar()
+
+    today_count = db.query(Appointment).filter(
+        func.date(Appointment.appointment_date) == today.isoformat(),
+        Appointment.status == "scheduled"
+    ).count()
+
+    return {
+        "clients": db.query(Client).count(),
+        "appointments_today": today_count,
+        "revenue": float(revenue),
+        "top_services": [
+            {"name": row[0], "count": row[1]}
+            for row in db.query(
+                Service.name,
+                func.count(Appointment.id)
+            ).join(
+                Appointment,
+                Appointment.service_id == Service.id
+            ).group_by(Service.name).all()
+        ]
     }
 
 
 # EXCEL EXPORT
 
 @app.get("/api/excel/export")
-def export_clients(db: Session = Depends(get_db)):
-    clients = db.query(Client).all()
-
-    df = pd.DataFrame([
-        {
-            "ID": c.id,
-            "Name": c.name,
-            "Phone": c.phone,
-            "Email": c.email,
-            "Notes": c.notes
-        }
-        for c in clients
-    ])
-
+def excel_export(
+    db: Session = Depends(get_db),
+    user=Depends(require_roles("admin", "manager"))
+):
     output = BytesIO()
 
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        df.to_excel(
-            writer, index=False, sheet_name="Clients"
-        )
+        for model, sheet in (
+            (Client, "Clients"),
+            (Employee, "Employees"),
+            (Service, "Services"),
+            (Appointment, "Appointments"),
+            (Expense, "Expenses")
+        ):
+            rows = [
+                serialize(x)
+                for x in db.query(model).all()
+            ]
+            pd.DataFrame(rows).to_excel(
+                writer, sheet_name=sheet,
+                index=False
+            )
 
     output.seek(0)
-
-    from fastapi.responses import StreamingResponse
-
     return StreamingResponse(
         output,
-        media_type=(
-            "application/vnd.openxmlformats-officedocument."
-            "spreadsheetml.sheet"
-        ),
-        headers={
-            "Content-Disposition":
-            "attachment; filename=clients.xlsx"
-        }
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=beautyflow.xlsx"}
     )
 
 
-# EXCEL IMPORT
-
-@app.post("/api/excel/import")
-async def import_clients(
+@app.post("/api/excel/import-clients")
+async def excel_import(
     file: UploadFile = File(...),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    user=Depends(require_roles("admin", "manager"))
 ):
     if not file.filename.lower().endswith(".xlsx"):
-        return {"error": "Only XLSX files are supported"}
+        raise HTTPException(400, "XLSX only")
 
-    content = await file.read()
-    df = pd.read_excel(BytesIO(content))
+    df = pd.read_excel(BytesIO(await file.read()))
 
-    required = {"Name"}
-    if not required.issubset(df.columns):
-        return {"error": "Excel must contain Name column"}
+    if "name" not in [str(c).lower() for c in df.columns]:
+        raise HTTPException(400, "Required column: name")
 
+    df.columns = [str(c).lower() for c in df.columns]
     imported = 0
 
     for _, row in df.iterrows():
-        name = row.get("Name")
+        name = row.get("name")
         if pd.isna(name) or not str(name).strip():
             continue
 
-        phone = row.get("Phone")
+        phone = row.get("phone")
         phone = None if pd.isna(phone) else str(phone)
 
         if phone and db.query(Client).filter(
@@ -309,17 +506,87 @@ async def import_clients(
         ).first():
             continue
 
-        client = Client(
+        db.add(Client(
             name=str(name).strip(),
             phone=phone,
-            email=(
-                None if pd.isna(row.get("Email"))
-                else str(row.get("Email"))
-            )
-        )
-        db.add(client)
+            email=None if pd.isna(row.get("email")) else str(row.get("email"))
+        ))
         imported += 1
 
     db.commit()
+    return {"imported": imported}
 
-    return {"success": True, "imported": imported}
+
+# PDF REPORT
+
+@app.get("/api/reports/monthly.pdf")
+def monthly_pdf(
+    db: Session = Depends(get_db),
+    user=Depends(require_roles("admin", "manager"))
+):
+    revenue = db.query(
+        func.coalesce(func.sum(Appointment.price), 0)
+    ).filter(
+        Appointment.status == "completed",
+        func.strftime("%Y-%m", Appointment.appointment_date)
+        == date.today().strftime("%Y-%m")
+    ).scalar()
+
+    expenses = db.query(
+        func.coalesce(func.sum(Expense.amount), 0)
+    ).filter(
+        func.strftime("%Y-%m", Expense.expense_date)
+        == date.today().strftime("%Y-%m")
+    ).scalar()
+
+    output = BytesIO()
+    pdf = canvas.Canvas(output)
+    pdf.setTitle("BeautyFlow Monthly Report")
+
+    pdf.setFont("Helvetica-Bold", 20)
+    pdf.drawString(50, 790, "BeautyFlow CRM")
+    pdf.setFont("Helvetica", 12)
+    pdf.drawString(50, 755, "Monthly Financial Report")
+    pdf.drawString(50, 715, f"Revenue: EUR {revenue:.2f}")
+    pdf.drawString(50, 690, f"Expenses: EUR {expenses:.2f}")
+    pdf.drawString(50, 665, f"Profit: EUR {revenue-expenses:.2f}")
+    pdf.save()
+
+    output.seek(0)
+    return StreamingResponse(
+        output,
+        media_type="application/pdf",
+        headers={"Content-Disposition": "attachment; filename=monthly-report.pdf"}
+    )
+
+
+# BACKUP
+
+@app.post("/api/backup")
+def backup(
+    user=Depends(require_roles("admin"))
+):
+    source = engine.url.database
+    if not source or not Path(source).exists():
+        raise HTTPException(500, "Database file unavailable")
+
+    destination = BACKUP_DIR / (
+        "beautyflow-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+        + ".db"
+    )
+
+    with sqlite3.connect(source) as src:
+        with sqlite3.connect(destination) as dst:
+            src.backup(dst)
+
+    return {"success": True, "filename": destination.name}
+
+
+@app.get("/api/backups")
+def list_backups(
+    user=Depends(require_roles("admin"))
+):
+    return [
+        {"filename": p.name, "size": p.stat().st_size}
+        for p in sorted(BACKUP_DIR.glob("*.db"))
+    ]
