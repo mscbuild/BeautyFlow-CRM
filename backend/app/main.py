@@ -573,7 +573,17 @@ def backup(
         "beautyflow-" + datetime.now().strftime("%Y%m%d-%H%M%S")
         + ".db"
     )
+from .reminders import start_reminders
 
+@app.on_event("startup")
+def startup():
+    start_reminders()
+
+@app.on_event("shutdown")
+def shutdown():
+    from .reminders import scheduler
+    if scheduler.running:
+        scheduler.shutdown()
     with sqlite3.connect(source) as src:
         with sqlite3.connect(destination) as dst:
             src.backup(dst)
