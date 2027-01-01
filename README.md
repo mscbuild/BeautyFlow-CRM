@@ -30,7 +30,7 @@ Python, FastAPI, React and SQLite.
 
 1. Clone the repository:
 
-   git clone https://github.com/YOUR_USERNAME/BeautyFlow-CRM.git
+   git clone https://github.com/mscbuild/BeautyFlow-CRM.git
 
 2. Open the project folder.
 
