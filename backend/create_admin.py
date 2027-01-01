@@ -1,34 +1,70 @@
 
 import getpass
+import sys
 
 from app.database import Base, engine, SessionLocal
 from app.models import User
 from app.security import hash_password
 
-Base.metadata.create_all(bind=engine)
+def main():
+    print("\n================================")
+    print("      BEAUTYFLOW CRM")
+    print("   ADMINISTRATOR CREATION")
+    print("================================\n")
 
-username = input("Admin username: ").strip()
-password = getpass.getpass("Admin password: ")
+    Base.metadata.create_all(bind=engine)
 
-if len(password) < 12:
-    raise SystemExit("Password must contain at least 12 characters")
+    username = input("Enter username: ").strip()
 
-db = SessionLocal()
+    if len(username) < 3:
+        print("Username must contain at least 3 characters.")
+        return
 
-try:
-    if db.query(User).filter(
-        User.username == username
-    ).first():
-        raise SystemExit("User already exists")
+    password = getpass.getpass("Enter password: ")
 
-    admin = User(
-        username=username,
-        password_hash=hash_password(password),
-        role="admin"
-    )
+    if len(password) < 12:
+        print("Password must contain at least 12 characters.")
+        return
 
-    db.add(admin)
-    db.commit()
-    print("Administrator created successfully")
-finally:
-    db.close()
+    confirm = getpass.getpass("Confirm password: ")
+
+    if password != confirm:
+        print("Passwords do not match.")
+        return
+
+    db = SessionLocal()
+
+    try:
+        existing = db.query(User).filter(
+            User.username == username
+        ).first()
+
+        if existing:
+            print("This username already exists.")
+            return
+
+        user = User(
+            username=username,
+            password_hash=hash_password(password),
+            role="admin",
+            active=True
+        )
+
+        db.add(user)
+        db.commit()
+
+        print("\nSUCCESS!")
+        print("Administrator created.")
+        print("Username:", username)
+        print("You can now log in to BeautyFlow CRM.")
+
+    except Exception as error:
+        db.rollback()
+        print("ERROR:", error)
+
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    main()
