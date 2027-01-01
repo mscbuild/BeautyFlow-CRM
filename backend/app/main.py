@@ -8,6 +8,7 @@ from fastapi import (
     FastAPI, Depends, HTTPException, UploadFile,
     File, Header
 )
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import func
@@ -27,6 +28,17 @@ from .security import (
 )
 
 app = FastAPI(title="BeautyFlow CRM 2.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 Base.metadata.create_all(bind=engine)
 
@@ -582,13 +594,11 @@ def startup():
 @app.on_event("shutdown")
 def shutdown():
     from .reminders import scheduler
-    if scheduler.running:
-        scheduler.shutdown()
-    with sqlite3.connect(source) as src:
-        with sqlite3.connect(destination) as dst:
-            src.backup(dst)
 
-    return {"success": True, "filename": destination.name}
+    if scheduler.running:
+        scheduler.shutdown(wait=False)
+
+    print("BeautyFlow CRM stopped successfully.")
 
 
 @app.get("/api/backups")
